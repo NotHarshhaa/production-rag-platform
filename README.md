@@ -23,7 +23,7 @@ Building a document chatbot is relatively straightforward. Building a RAG applic
 - API-key authentication with tenant isolation
 - Containerized deployment and automated testing
 
-The platform ships working defaults that need no API keys or model downloads (deterministic hashing embeddings + a stub LLM), so you can run the full stack — ingest, query, evaluate, observe — out of the box, then swap in real providers via configuration.
+The platform ships working defaults that need no API keys or model downloads (deterministic hashing embeddings + a stub LLM), so you can run the full stack ingest, query, evaluate, observe out of the box, then swap in real providers via configuration.
 
 ## Key Features
 
@@ -143,66 +143,29 @@ production-rag-platform/
 │   ├── main.py                  # App factory, middleware, lifespan
 │   ├── api/
 │   │   ├── routes/
-│   │   │   ├── documents.py     # Upload / index / update / list / delete
+│   │   │   ├── documents.py     # Upload / index / update / list / delete / download
 │   │   │   ├── query.py         # /query, /query/stream (SSE), /retrieval/preview
 │   │   │   ├── conversations.py # Server-side chat sessions
 │   │   │   ├── maintenance.py   # Retention sweeps (admin-gated)
-│   │   │   └── health.py        # /health
+│   │   │   ├── health.py        # /health
+│   │   │   └── ui.py            # Interactive Web UI route
 │   │   ├── auth.py              # API keys → tenant mapping, quotas, admin keys
 │   │   ├── dependencies.py      # ServiceContainer wiring
 │   │   └── schemas.py           # Request/response models
-│   ├── core/
-│   │   ├── config.py            # Validated settings (pydantic-settings)
-│   │   ├── logging.py           # Structured logs + request IDs
-│   │   └── ratelimit.py         # Shared sliding-window limiter (IP + per-key quotas)
-│   ├── ingestion/
-│   │   ├── loaders.py           # PDF / TXT / Markdown extraction
-│   │   ├── chunking.py          # Paragraph-aware chunking
-│   │   ├── pipeline.py          # Ingest / index / replace / delete
-│   │   ├── retention.py         # Retention sweeps (background + on demand)
-│   │   └── worker.py            # Background indexing workers
-│   ├── retrieval/
-│   │   ├── embeddings.py        # hashing / sentence-transformers / openai
-│   │   ├── vector_store.py      # local / in-memory / Qdrant
-│   │   ├── hybrid_search.py     # BM25 + RRF hybrid and agentic retriever
-│   │   ├── query_decomposer.py  # Sub-query decomposition for agentic mode
-│   │   └── reranker.py          # Optional cross-encoder reranking
-│   ├── generation/
-│   │   ├── prompts.py           # Grounded prompt templates (versioned)
-│   │   └── answer.py            # Answer service, cache, LLM providers
-│   ├── evaluation/
-│   │   ├── datasets.py          # JSONL dataset loading
-│   │   ├── metrics.py           # Recall@K / Precision@K / MRR / answer heuristics
-│   │   ├── judge.py             # LLM-as-judge rubric grading
-│   │   └── runner.py            # CLI evaluation runner (--with-answers, --judge)
-│   ├── observability/
-│   │   ├── metrics.py           # Prometheus metrics + /metrics endpoint
-│   │   └── tracing.py           # Optional OpenTelemetry
-│   └── storage/
-│       ├── database.py          # Engine, Document/Conversation models, schema upgrades
-│       └── repository.py        # Tenant-scoped document + conversation repositories
-├── tests/
-│   ├── unit/                    # Chunking, BM25, metrics, auth, cache…
-│   ├── integration/             # Full API tests with stub providers
-│   └── evaluation/              # Runner smoke test
-├── evals/
-│   └── sample_questions.jsonl   # Versioned evaluation dataset
-├── samples/                     # Sample corpus for the quickstart
-├── scripts/
-│   ├── ingest_documents.py      # Ingest files/directories from the CLI
-│   └── query.py                 # Ask questions from the CLI
-├── deploy/kubernetes/           # Namespace, StatefulSets, Deployment, HPA, Ingress
-├── docker/                      # Prometheus config, Grafana provisioning + dashboard
-├── docs/
-│   ├── architecture.md          # Design decisions and module walkthrough
-│   └── evaluation.md            # Metrics definitions and baseline workflow
-├── .github/workflows/ci.yml     # Lint, tests, evaluation smoke
-├── .env.example
-├── Dockerfile
-├── compose.yaml                 # api + postgres + qdrant + prometheus + grafana
-├── pyproject.toml
-├── LICENSE
-└── README.md
+│   ├── core/                    # Config, structured logging, sliding-window limiter
+│   ├── ingestion/               # Loaders, chunking, pipeline, worker pool, retention
+│   ├── retrieval/               # Embeddings, vector stores, BM25 + RRF, decomposer, reranker
+│   ├── generation/              # Prompts, AnswerService, QueryCache, LLM providers
+│   ├── evaluation/              # Datasets, retrieval/answer metrics, LLM-as-judge, runner
+│   ├── observability/           # Prometheus /metrics and optional OpenTelemetry
+│   ├── storage/                 # SQLAlchemy models (Document, Conversation, SystemState) & repos
+│   └── ui/index.html            # Built-in Web UI
+├── deploy/kubernetes/           # Deployment, StatefulSets, HPA, Ingress
+├── docker/                      # Prometheus config & Grafana dashboard provisioning
+├── docs/                        # Architecture & evaluation guides
+├── evals/                       # Versioned evaluation datasets & reports
+├── scripts/                     # CLI ingestion & query tools
+└── tests/                       # Unit, integration, and evaluation tests
 ```
 
 ## Getting Started
@@ -255,6 +218,7 @@ AUTH_ENABLED=true                          # require API keys
 API_KEYS=sk-team-a:acme:60,sk-team-b:globex  # key:tenant[:quota-per-minute] pairs
 ADMIN_KEYS=sk-team-a                       # keys allowed to run maintenance endpoints
 RETENTION_DAYS=90                          # delete documents untouched for 90 days
+TRUST_PROXY_HEADERS=true                   # honor X-Forwarded-For behind a reverse proxy
 ```
 
 ### 4. Ingest, query, evaluate
@@ -431,76 +395,25 @@ Automated evaluation scores are useful signals, not proof that every answer is c
 
 Implemented in this repository:
 
-- File-type allow list and upload size limits enforced before the body is read.
+- File-type allow list, upload size limits enforced before the body is read, and sanitized `Content-Disposition` filenames on download.
 - Retrieved documents treated as untrusted input; prompts instruct the model to ignore embedded instructions.
 - API-key authentication with tenant isolation — one tenant's documents can never leak into another tenant's results.
 - Per-key request quotas (`key:tenant:quota` entries in `API_KEYS`) with 429 + `Retry-After` on exhaustion.
 - Maintenance endpoints gated behind `ADMIN_KEYS` when auth is enabled.
-- Retention policies to expire stale documents automatically.
-- Query-result cache invalidated on every corpus change.
+- Retention policies to expire stale documents automatically, coordinated across replicas via a database lease.
+- Query-result cache and BM25 index invalidated across replicas on every corpus change via a shared `corpus_revision` counter.
 - API keys and credentials stay out of source control (`.env` is gitignored).
-- No document text or secrets in logs — only ids, statuses, and timings.
-- Timeouts and retries on external model calls; optional per-IP rate limiting.
+- No document text or secrets in logs — only ids, statuses, and timings; unmatched routes are collapsed in Prometheus labels to prevent cardinality explosion.
+- Persistent HTTP connection pooling, timeouts, and retries on external model calls; optional per-IP rate limiting (`TRUST_PROXY_HEADERS=true` when behind an ingress/proxy).
 - `/health` and `/metrics` are the only unauthenticated endpoints.
 
-Still open for production hardening: backup/restore procedures and full RBAC beyond tenant scoping and admin keys.
+Still open for production hardening:
+- Distributed rate limiting and query caching (e.g. Redis) — current limiters and cache are per-process.
+- Qdrant sparse vectors for large-scale keyword search (the current BM25 index rebuilds in memory from `iter_chunks()`).
+- Object storage (S3/MinIO) for large raw uploads instead of SQL BLOBs.
+- Alembic schema migrations, backup/restore procedures, and full RBAC beyond tenant scoping and admin keys.
 
 RAG does not automatically prevent prompt injection or guarantee factual responses. Production deployments need explicit security controls and testing.
-
-## Development Roadmap
-
-### Phase 1 — Working RAG MVP ✅
-
-- [x] FastAPI application and health endpoint
-- [x] PDF, TXT, and Markdown ingestion
-- [x] Chunking and embeddings
-- [x] Vector storage and semantic search
-- [x] Question-answer endpoint with citations
-- [x] Unit and integration tests
-
-### Phase 2 — Retrieval Improvements ✅
-
-- [x] Hybrid search (BM25 + RRF fusion)
-- [x] Metadata filtering (documents, tenants)
-- [x] Configurable chunking
-- [x] Optional reranking
-- [x] Document update and deletion workflows
-
-### Phase 3 — Evaluation ✅
-
-- [x] Versioned evaluation dataset
-- [x] Retrieval metrics (Recall@K, Precision@K, MRR)
-- [x] Answer faithfulness evaluation
-- [x] Citation verification
-- [x] Regression checks in CI
-
-### Phase 4 — Production Operations ✅
-
-- [x] Docker Compose deployment
-- [x] Structured logs; optional distributed tracing
-- [x] Prometheus metrics and Grafana dashboards
-- [x] Request timeouts, retries, and rate limiting
-- [x] Token usage and cost tracking
-
-### Phase 5 — Advanced Capabilities ✅
-
-- [x] Streaming responses
-- [x] Background ingestion workers
-- [x] Authentication and multi-user access
-- [x] Pluggable model and vector-store adapters
-- [x] Query result caching
-- [x] Kubernetes deployment examples
-- [x] Agentic retrieval (query decomposition + multi-query fusion)
-- [x] LLM-as-judge evaluation (built-in rubric grader with heuristic fallback)
-- [ ] pgvector adapter
-- [ ] Alembic schema migrations
-
-### Phase 6 — Platform Hardening ✅
-
-- [x] Server-side conversation sessions (`/conversations` + `conversation_id`)
-- [x] Document retention policy (`RETENTION_DAYS` + `POST /maintenance/retention`)
-- [x] Per-API-key quotas and admin keys for maintenance endpoints
-- [x] Agentic retrieval preview in the debugging endpoint
 
 ## Contributing
 
