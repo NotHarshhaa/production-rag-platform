@@ -62,6 +62,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     # --- Middleware -------------------------------------------------------
+    if settings.is_production and settings.cors_origin_list == ["*"]:
+        logger.warning(
+            "CORS_ORIGINS is set to '*' in production; restrict it to trusted origins."
+        )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
@@ -76,7 +80,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def request_context(request: Request, call_next):
         request_id = uuid.uuid4().hex[:12]
         token = request_id_var.set(request_id)
-        client_ip = request.client.host if request.client else "unknown"
+        forwarded = request.headers.get("X-Forwarded-For") if settings.trust_proxy_headers else None
+        if forwarded:
+            client_ip = forwarded.split(",")[0].strip() or "unknown"
+        else:
+            client_ip = request.client.host if request.client else "unknown"
         try:
             if not limiter.allow(client_ip):
                 return JSONResponse(
@@ -107,7 +115,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             IN_PROGRESS.dec()
             route = request.scope.get("route")
-            route_template = route.path if route is not None else request.url.path
+            route_template = route.path if route is not None else "unmatched"
             REQUESTS_TOTAL.labels(method=method, route=route_template, status=status_code).inc()
             REQUEST_LATENCY.labels(method=method, route=route_template).observe(
                 time.perf_counter() - started

@@ -11,7 +11,7 @@ import json
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, undefer
 
 from app.storage.database import (
@@ -19,6 +19,7 @@ from app.storage.database import (
     Conversation,
     ConversationMessage,
     Document,
+    SystemState,
 )
 
 
@@ -64,12 +65,19 @@ class DocumentRepository:
             session.expunge(document)
         return document
 
-    def get(self, document_id: str, tenant_id: str | None = None) -> Document | None:
+    def get(
+        self,
+        document_id: str,
+        tenant_id: str | None = None,
+        include_content: bool = False,
+    ) -> Document | None:
         with Session(self.engine) as session:
             stmt = select(Document).where(Document.id == document_id)
             if tenant_id is not None:
                 stmt = stmt.where(Document.tenant_id == tenant_id)
-            document = session.scalar(stmt.options(undefer(Document.content)))
+            if include_content:
+                stmt = stmt.options(undefer(Document.content))
+            document = session.scalar(stmt)
             if document is not None:
                 session.expunge_all()
             return document
@@ -79,7 +87,7 @@ class DocumentRepository:
             stmt = select(Document).where(Document.sha256 == sha256)
             if tenant_id is not None:
                 stmt = stmt.where(Document.tenant_id == tenant_id)
-            document = session.scalar(stmt.options(undefer(Document.content)))
+            document = session.scalar(stmt)
             if document is not None:
                 session.expunge_all()
             return document
@@ -172,6 +180,73 @@ class DocumentRepository:
             session.expunge_all()
             return documents
 
+    def get_corpus_revision(self) -> int:
+        """Return the shared corpus revision counter."""
+
+        with Session(self.engine) as session:
+            row = session.get(SystemState, "corpus_revision")
+            return int(row.value) if row is not None else 0
+
+    def bump_corpus_revision(self) -> int:
+        """Atomically increment and return the shared corpus revision counter."""
+
+        from sqlalchemy.exc import IntegrityError
+
+        for _ in range(5):
+            with Session(self.engine) as session:
+                row = session.get(SystemState, "corpus_revision")
+                if row is None:
+                    try:
+                        session.add(SystemState(key="corpus_revision", value="1"))
+                        session.commit()
+                        return 1
+                    except IntegrityError:
+                        session.rollback()
+                        continue
+                current = int(row.value)
+                next_val = current + 1
+                updated = session.execute(
+                    text(
+                        "UPDATE system_state SET value = :next_val "
+                        "WHERE key = 'corpus_revision' AND value = :current"
+                    ),
+                    {"next_val": str(next_val), "current": str(current)},
+                )
+                session.commit()
+                if updated.rowcount == 1:
+                    return next_val
+        return self.get_corpus_revision()
+
+    def try_acquire_retention_lease(self, interval_seconds: int) -> bool:
+        """Claim the periodic retention sweep lease if ``interval_seconds`` elapsed."""
+
+        from sqlalchemy.exc import IntegrityError
+
+        now = _utcnow()
+        now_ts = now.timestamp()
+        with Session(self.engine) as session:
+            row = session.get(SystemState, "retention_last_run")
+            if row is None:
+                try:
+                    session.add(SystemState(key="retention_last_run", value=str(now_ts)))
+                    session.commit()
+                    return True
+                except IntegrityError:
+                    session.rollback()
+                    return False
+            last_ts = float(row.value)
+            if now_ts - last_ts < interval_seconds:
+                return False
+            updated = session.execute(
+                text(
+                    "UPDATE system_state SET value = :new_ts "
+                    "WHERE key = 'retention_last_run' AND value = :old_ts"
+                ),
+                {"new_ts": str(now_ts), "old_ts": row.value},
+            )
+            session.commit()
+            return updated.rowcount == 1
+
 
 class ConversationRepository:
     """Tenant-scoped storage for chat sessions and their messages."""
@@ -210,6 +285,25 @@ class ConversationRepository:
             conversations = list(session.scalars(stmt))
             session.expunge_all()
             return conversations
+
+    def list_with_counts(self, tenant_id: str | None = None) -> list[tuple[Conversation, int]]:
+        """List conversations along with their message counts in a single query."""
+
+        with Session(self.engine) as session:
+            stmt = (
+                select(Conversation, func.count(ConversationMessage.id))
+                .outerjoin(
+                    ConversationMessage,
+                    ConversationMessage.conversation_id == Conversation.id,
+                )
+                .group_by(Conversation.id)
+                .order_by(Conversation.updated_at.desc())
+            )
+            if tenant_id is not None:
+                stmt = stmt.where(Conversation.tenant_id == tenant_id)
+            rows = list(session.execute(stmt).all())
+            session.expunge_all()
+            return [(conv, int(cnt)) for conv, cnt in rows]
 
     def rename(self, conversation_id: str, title: str) -> Conversation | None:
         with Session(self.engine) as session:

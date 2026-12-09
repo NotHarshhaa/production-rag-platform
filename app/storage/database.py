@@ -93,6 +93,19 @@ class ConversationMessage(Base):
         return f"<ConversationMessage id={self.id!r} role={self.role!r}>"
 
 
+class SystemState(Base):
+    """Lightweight key-value table for cluster-wide coordination state.
+
+    Stores shared ``corpus_revision`` (for multi-replica BM25/cache
+    invalidation) and ``retention_last_run`` (to avoid duplicate sweeps).
+    """
+
+    __tablename__ = "system_state"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
+
+
 def build_engine(database_url: str):
     """Create an engine, creating the parent directory for SQLite URLs."""
 

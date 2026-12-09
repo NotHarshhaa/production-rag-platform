@@ -13,6 +13,8 @@ in ``build_embedding_provider``.
 """
 
 import hashlib
+import threading
+import time
 from abc import ABC, abstractmethod
 
 import numpy as np
@@ -154,39 +156,74 @@ class OpenAIEmbeddings(EmbeddingProvider):
         api_key: str | None = None,
         base_url: str = "https://api.openai.com/v1",
         timeout: float = 60.0,
+        batch_size: int = 64,
+        max_retries: int = 2,
     ) -> None:
         self._model = model or "text-embedding-3-small"
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.batch_size = max(1, batch_size)
+        self.max_retries = max(0, max_retries)
         self.name = self._model
         self.dimension = 0
+        self._client = None
+        self._client_lock = threading.Lock()
+
+    def _get_client(self):
+        if self._client is None:
+            with self._client_lock:
+                if self._client is None:
+                    import httpx
+
+                    self._client = httpx.Client(timeout=self.timeout)
+        return self._client
+
+    def close(self) -> None:
+        with self._client_lock:
+            if self._client is not None:
+                self._client.close()
+                self._client = None
 
     def _request(self, input_texts: list[str]) -> list[list[float]]:
         import httpx
 
         if not self.api_key:
             raise EmbeddingError("LLM_API_KEY is required for the openai embedding provider")
-        response = httpx.post(
-            f"{self.base_url}/embeddings",
-            headers={"Authorization": f"Bearer {self.api_key}"},
-            json={"model": self._model, "input": input_texts},
-            timeout=self.timeout,
-        )
-        if response.status_code != 200:
-            raise EmbeddingError(
-                f"Embedding request failed with status {response.status_code}: "
-                f"{response.text[:200]}"
-            )
-        data = response.json()["data"]
-        vectors = [item["embedding"] for item in sorted(data, key=lambda d: d["index"])]
-        self.dimension = len(vectors[0])
-        return vectors
+        client = self._get_client()
+        last_error: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = client.post(
+                    f"{self.base_url}/embeddings",
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    json={"model": self._model, "input": input_texts},
+                )
+                if response.status_code == 200:
+                    data = response.json()["data"]
+                    vectors = [item["embedding"] for item in sorted(data, key=lambda d: d["index"])]
+                    self.dimension = len(vectors[0])
+                    return vectors
+                err = EmbeddingError(
+                    f"Embedding request failed with status {response.status_code}: "
+                    f"{response.text[:200]}"
+                )
+                if response.status_code not in (429, 500, 502, 503, 504):
+                    raise err
+                last_error = err
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_error = exc
+            if attempt < self.max_retries:
+                time.sleep(0.5 * (2**attempt))
+        raise EmbeddingError(f"Embedding request failed after retries: {last_error}")
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        return self._request(texts)
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), self.batch_size):
+            vectors.extend(self._request(texts[start : start + self.batch_size]))
+        return vectors
 
     def embed_query(self, text: str) -> list[float]:
         return self._request([text])[0]

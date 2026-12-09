@@ -19,6 +19,7 @@ require a key listed in ADMIN_KEYS when auth is enabled.
 
 import hmac
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request, status
@@ -87,6 +88,16 @@ def _provided_key(request: Request) -> str | None:
     return None
 
 
+@lru_cache(maxsize=16)
+def _cached_api_keys(raw: str, default_tenant: str) -> dict[str, ApiKeyConfig]:
+    return parse_api_key_configs(raw, default_tenant)
+
+
+@lru_cache(maxsize=16)
+def _cached_admin_keys(raw: str) -> tuple[str, ...]:
+    return tuple(k.strip() for k in raw.split(",") if k.strip())
+
+
 def authenticate(request: Request) -> ApiKeyConfig:
     """Authenticate the request and enforce the key's quota, if configured."""
 
@@ -103,7 +114,7 @@ def authenticate(request: Request) -> ApiKeyConfig:
             headers={"WWW-Authenticate": "ApiKey"},
         )
 
-    expected = parse_api_key_configs(settings.api_keys, settings.default_tenant)
+    expected = _cached_api_keys(settings.api_keys, settings.default_tenant)
     config = next(
         (cfg for key, cfg in expected.items() if hmac.compare_digest(key, provided)), None
     )
@@ -145,7 +156,7 @@ def require_admin(request: Request) -> None:
     if not settings.auth_enabled:
         return
     config = authenticate(request)
-    admin_keys = [k.strip() for k in settings.admin_keys.split(",") if k.strip()]
+    admin_keys = _cached_admin_keys(settings.admin_keys)
     if config.key and any(hmac.compare_digest(k, config.key) for k in admin_keys):
         return
     logger.warning("Rejected non-admin key on a maintenance endpoint")

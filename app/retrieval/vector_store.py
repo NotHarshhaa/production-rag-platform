@@ -9,6 +9,8 @@ pgvector) by subclassing ``VectorStore`` and registering it in
 
 import json
 import logging
+import os
+import tempfile
 import threading
 import uuid
 from abc import ABC, abstractmethod
@@ -99,7 +101,7 @@ class InMemoryVectorStore(VectorStore):
     """NumPy-backed cosine similarity store for development and tests."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._vectors: dict[str, np.ndarray] = {}
         self._metadata: dict[str, dict[str, Any]] = {}
         self._ids: list[str] = []
@@ -150,6 +152,7 @@ class InMemoryVectorStore(VectorStore):
             self._rebuild_matrix()
             ids = list(self._ids)
             matrix = self._matrix
+            metadata_snapshot = {rid: self._metadata.get(rid, {}) for rid in ids}
         if matrix is None or not ids:
             return []
 
@@ -163,7 +166,7 @@ class InMemoryVectorStore(VectorStore):
 
         results: list[SearchResult] = []
         for record_id, score in zip(ids, scores.tolist(), strict=True):
-            metadata = self._metadata.get(record_id, {})
+            metadata = metadata_snapshot.get(record_id, {})
             if not matches_filter(metadata, metadata_filter):
                 continue
             results.append(SearchResult(id=record_id, score=float(score), metadata=metadata))
@@ -171,10 +174,13 @@ class InMemoryVectorStore(VectorStore):
         return results[:top_k]
 
     def iter_chunks(self, document_id: str | None = None) -> Iterator[VectorRecord]:
-        for record_id in list(self._ids):
-            metadata = self._metadata.get(record_id)
-            if metadata is None:
-                continue
+        with self._lock:
+            items = [
+                (record_id, dict(self._metadata[record_id]))
+                for record_id in self._ids
+                if record_id in self._metadata
+            ]
+        for record_id, metadata in items:
             if document_id and metadata.get("document_id") != document_id:
                 continue
             yield VectorRecord(id=record_id, vector=[], metadata=metadata)
@@ -233,21 +239,29 @@ class LocalVectorStore(InMemoryVectorStore):
             }
             for record_id in self._ids
         ]
-        self.path.write_text(json.dumps(payload), encoding="utf-8")
+        fd, tmp_path = tempfile.mkstemp(dir=self.path.parent, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            os.replace(tmp_path, self.path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
 
     def add(self, records: list[VectorRecord]) -> None:
-        super().add(records)
         with self._lock:
+            super().add(records)
             self._save()
 
     def delete_document(self, document_id: str) -> None:
-        super().delete_document(document_id)
         with self._lock:
+            super().delete_document(document_id)
             self._save()
 
     def clear(self) -> None:
-        super().clear()
         with self._lock:
+            super().clear()
             self._save()
 
 
@@ -282,11 +296,12 @@ class QdrantVectorStore(VectorStore):
                 ),
             )
             try:
-                self._client.create_payload_index(
-                    collection_name=self.collection,
-                    field_name="document_id",
-                    field_schema=qmodels.PayloadSchemaType.KEYWORD,
-                )
+                for field_name in ("document_id", "tenant_id"):
+                    self._client.create_payload_index(
+                        collection_name=self.collection,
+                        field_name=field_name,
+                        field_schema=qmodels.PayloadSchemaType.KEYWORD,
+                    )
             except Exception:  # pragma: no cover - index is an optimization
                 pass
 

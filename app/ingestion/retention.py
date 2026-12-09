@@ -64,6 +64,8 @@ class RetentionSweeper:
     def _run(self) -> None:
         while not self._stop.wait(self.interval_seconds):
             try:
+                if not self.pipeline.repository.try_acquire_retention_lease(self.interval_seconds):
+                    continue
                 sweep_retention(self.pipeline, self.retention_days)
             except Exception:  # pragma: no cover - never kill the sweeper
                 logger.exception("Retention sweep failed")

@@ -239,6 +239,23 @@ class OpenAIChatLLM(LLMProvider):
         self.name = "openai"
         self.model = settings.llm_model
         self._settings = settings
+        self._client = None
+        self._client_lock = threading.Lock()
+
+    def _get_client(self):
+        if self._client is None:
+            with self._client_lock:
+                if self._client is None:
+                    import httpx
+
+                    self._client = httpx.Client(timeout=self._settings.llm_timeout_seconds)
+        return self._client
+
+    def close(self) -> None:
+        with self._client_lock:
+            if self._client is not None:
+                self._client.close()
+                self._client = None
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -266,13 +283,13 @@ class OpenAIChatLLM(LLMProvider):
         started = time.perf_counter()
         last_error: Exception | None = None
 
+        client = self._get_client()
         for attempt in range(self._settings.llm_max_retries + 1):
             try:
-                response = httpx.post(
+                response = client.post(
                     url,
                     headers=self._headers(),
                     json=self._payload(messages, temperature, max_tokens, stream=False),
-                    timeout=self._settings.llm_timeout_seconds,
                 )
                 if response.status_code >= 400:
                     raise LLMError(
@@ -299,16 +316,14 @@ class OpenAIChatLLM(LLMProvider):
     def stream(
         self, messages: list[dict[str, str]], temperature: float, max_tokens: int
     ) -> Iterator[str]:
-        import httpx
-
         url = f"{self._settings.llm_base_url.rstrip('/')}/chat/completions"
+        client = self._get_client()
         try:
-            with httpx.stream(
+            with client.stream(
                 "POST",
                 url,
                 headers=self._headers(),
                 json=self._payload(messages, temperature, max_tokens, stream=True),
-                timeout=self._settings.llm_timeout_seconds,
             ) as response:
                 if response.status_code >= 400:
                     body = response.read().decode("utf-8", errors="replace")
@@ -425,6 +440,24 @@ class AnswerService:
         )
         return round(cost, 6)
 
+    def _current_revision(self) -> int:
+        if hasattr(self.retriever, "current_revision"):
+            return self.retriever.current_revision()
+        return self.retriever.vector_store.get_revision()
+
+    @staticmethod
+    def _is_refusal(answer: str) -> bool:
+        lower = answer.lower()
+        return any(
+            phrase in lower
+            for phrase in (
+                "cannot be found in the documents",
+                "could not find relevant information",
+                "do not contain enough information",
+                "not enough information in the",
+            )
+        )
+
     def answer(
         self,
         question: str,
@@ -433,7 +466,7 @@ class AnswerService:
         mode: str | None = None,
         conversation_history: list[dict[str, str]] | None = None,
     ) -> AnswerResult:
-        revision = self.retriever.vector_store.get_revision()
+        revision = self._current_revision()
         cache_key = self._cache_key(question, top_k, metadata_filter, mode, conversation_history)
         cached_result = self.cache.get(cache_key, revision)
         if cached_result is not None:
@@ -501,19 +534,23 @@ class AnswerService:
 
         citations = parse_citations(response.text, chunks)
         groundedness = round(faithfulness_estimate(response.text, [c.text for c in chunks]), 4)
+        insufficient = False
         if not citations:
-            # The model cited nothing; surface the top chunk so answers always
-            # point at at least one source.
-            top = chunks[0]
-            citations = [
-                Citation(
-                    document_id=top.document_id,
-                    document_name=top.document_name,
-                    page=top.page,
-                    chunk_id=top.chunk_id,
-                    score=top.score,
-                )
-            ]
+            if self._is_refusal(response.text):
+                insufficient = True
+            else:
+                # The model cited nothing; surface the top chunk so answers always
+                # point at at least one source.
+                top = chunks[0]
+                citations = [
+                    Citation(
+                        document_id=top.document_id,
+                        document_name=top.document_name,
+                        page=top.page,
+                        chunk_id=top.chunk_id,
+                        score=top.score,
+                    )
+                ]
 
         total_ms = (time.perf_counter() - started) * 1000
         result = AnswerResult(
@@ -521,7 +558,7 @@ class AnswerService:
             answer=response.text,
             citations=citations,
             chunks=chunks,
-            insufficient_context=False,
+            insufficient_context=insufficient,
             groundedness_score=groundedness,
             retrieval_mode=mode or ("hybrid" if self.settings.hybrid_retrieval else "semantic"),
             retrieval_latency_ms=round(retrieval_latency_ms, 2),
@@ -553,6 +590,10 @@ class AnswerService:
         chunks = self.retriever.retrieve(
             search_query, top_k=top_k, metadata_filter=metadata_filter, mode=mode
         )
+        if chunks and self.reranker.enabled:
+            limit = top_k or self.settings.retrieval_top_k
+            chunks = self.reranker.rerank(search_query, chunks, limit)
+
         yield {
             "type": "retrieval",
             "data": {
@@ -590,6 +631,7 @@ class AnswerService:
         context = build_context(chunks)
         messages = build_messages(question, context, conversation_history=conversation_history)
         collected: list[str] = []
+        llm_started = time.perf_counter()
         try:
             for delta in self.llm.stream(
                 messages,
@@ -601,9 +643,32 @@ class AnswerService:
         except LLMError as exc:
             yield {"type": "error", "data": {"detail": str(exc)}}
             return
+        finally:
+            LLM_LATENCY.labels(provider=self.llm.name).observe(time.perf_counter() - llm_started)
 
         answer = "".join(collected)
+        prompt_tokens = estimate_tokens_pair(question, context)
+        completion_tokens = estimate_tokens(answer)
+        LLM_TOKENS.labels(type="prompt").inc(prompt_tokens)
+        LLM_TOKENS.labels(type="completion").inc(completion_tokens)
+        LLM_COST.inc(self._estimate_cost(prompt_tokens, completion_tokens))
+
         citations = parse_citations(answer, chunks)
+        insufficient = False
+        if not citations:
+            if self._is_refusal(answer):
+                insufficient = True
+            else:
+                top = chunks[0]
+                citations = [
+                    Citation(
+                        document_id=top.document_id,
+                        document_name=top.document_name,
+                        page=top.page,
+                        chunk_id=top.chunk_id,
+                        score=top.score,
+                    )
+                ]
         yield {
             "type": "done",
             "data": {
@@ -618,7 +683,7 @@ class AnswerService:
                     }
                     for citation in citations
                 ],
-                "insufficient_context": False,
+                "insufficient_context": insufficient,
                 "groundedness_score": round(
                     faithfulness_estimate(answer, [c.text for c in chunks]), 4
                 ),

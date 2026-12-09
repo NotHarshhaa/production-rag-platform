@@ -127,6 +127,7 @@ class Settings(BaseSettings):
 
     # Rate limiting (requests per minute per client IP; 0 disables)
     rate_limit_per_minute: int = 0
+    trust_proxy_headers: bool = False
 
     @model_validator(mode="after")
     def _validate_ranges(self) -> "Settings":

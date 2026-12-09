@@ -41,6 +41,10 @@ class ServiceContainer:
     def shutdown(self) -> None:
         if self.indexer is not None:
             self.indexer.shutdown()
+        for component in (self.answer_service.llm, self.retriever.embeddings):
+            close = getattr(component, "close", None)
+            if callable(close):
+                close()
 
 
 def build_container(settings: Settings | None = None) -> ServiceContainer:
@@ -58,7 +62,13 @@ def build_container(settings: Settings | None = None) -> ServiceContainer:
     vector_store = build_vector_store(settings, dimension)
 
     llm = build_llm_provider(settings)
-    retriever = HybridRetriever(embeddings, vector_store, settings, llm=llm)
+    retriever = HybridRetriever(
+        embeddings,
+        vector_store,
+        settings,
+        llm=llm,
+        revision_provider=lambda: vector_store.get_revision() + repository.get_corpus_revision(),
+    )
     reranker = build_reranker(settings)
     pipeline = IngestionPipeline(repository, embeddings, vector_store, settings)
     answer_service = AnswerService(retriever, reranker, llm, settings)

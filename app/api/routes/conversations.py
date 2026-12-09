@@ -74,11 +74,11 @@ def list_conversations(container: _Container, tenant: Tenant) -> list[Conversati
             id=conversation.id,
             title=conversation.title,
             tenant_id=conversation.tenant_id,
-            message_count=container.conversations.message_count(conversation.id),
+            message_count=count,
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
         )
-        for conversation in container.conversations.list(tenant)
+        for conversation, count in container.conversations.list_with_counts(tenant)
     ]
 
 

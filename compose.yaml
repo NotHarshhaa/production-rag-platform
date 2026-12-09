@@ -14,7 +14,7 @@ services:
       # [embeddings-local] extra to the Dockerfile.
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-hashing}
       LLM_PROVIDER: ${LLM_PROVIDER:-stub}
-      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.openai.com/v1}
       METRICS_ENABLED: "true"

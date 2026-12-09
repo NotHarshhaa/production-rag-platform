@@ -6,8 +6,11 @@ retrieval filtering enforces isolation at query time.
 """
 
 import hashlib
+import threading
 import time
 from dataclasses import dataclass
+
+from sqlalchemy.exc import IntegrityError
 
 from app.core.config import Settings
 from app.core.logging import get_logger
@@ -56,6 +59,16 @@ class IngestionPipeline:
         self.embeddings = embeddings
         self.vector_store = vector_store
         self.settings = settings
+        self._locks_guard = threading.Lock()
+        self._doc_locks: dict[str, threading.Lock] = {}
+
+    def _lock_for(self, document_id: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._doc_locks.get(document_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._doc_locks[document_id] = lock
+            return lock
 
     def ingest(self, name: str, data: bytes, tenant_id: str = DEFAULT_TENANT) -> tuple[str, bool]:
         """Persist an upload. Returns (document_id, is_duplicate).
@@ -74,14 +87,24 @@ class IngestionPipeline:
             return existing.id, True
 
         content_type = detect_content_type(name)
-        document = self.repository.create(
-            name=name,
-            content_type=content_type,
-            size_bytes=len(data),
-            sha256=sha256,
-            content=data,
-            tenant_id=tenant_id,
-        )
+        try:
+            document = self.repository.create(
+                name=name,
+                content_type=content_type,
+                size_bytes=len(data),
+                sha256=sha256,
+                content=data,
+                tenant_id=tenant_id,
+            )
+        except IntegrityError:
+            existing = self.repository.get_by_sha256(sha256, tenant_id)
+            if existing is not None:
+                logger.info(
+                    "Concurrent duplicate upload detected",
+                    extra={"file": name, "existing_document_id": existing.id},
+                )
+                return existing.id, True
+            raise
         logger.info(
             "Document stored",
             extra={"document_id": document.id, "file": name, "tenant": tenant_id},
@@ -132,76 +155,80 @@ class IngestionPipeline:
         """
 
         started = time.perf_counter()
-        document = self.repository.get(document_id, tenant_id)
-        if document is None:
-            raise DocumentNotFoundError(document_id)
+        with self._lock_for(document_id):
+            document = self.repository.get(document_id, tenant_id, include_content=True)
+            if document is None:
+                raise DocumentNotFoundError(document_id)
 
-        try:
-            loaded = load_document(document.name, document.content)
-            chunks = chunk_document(
-                loaded, self.settings.chunk_size, self.settings.chunk_overlap
-            )
-            if not chunks:
-                raise IngestionError(
-                    "No extractable text found; the document cannot be indexed"
+            try:
+                loaded = load_document(document.name, document.content)
+                chunks = chunk_document(
+                    loaded, self.settings.chunk_size, self.settings.chunk_overlap
                 )
+                if not chunks:
+                    raise IngestionError(
+                        "No extractable text found; the document cannot be indexed"
+                    )
 
-            vectors = self.embeddings.embed_documents([chunk.text for chunk in chunks])
-            self.vector_store.delete_document(document_id)
-            records = [
-                VectorRecord(
-                    id=f"{document_id}:{chunk.index}",
-                    vector=vector,
-                    metadata={
-                        "chunk_id": f"{document_id}:{chunk.index}",
-                        "chunk_index": chunk.index,
+                vectors = self.embeddings.embed_documents([chunk.text for chunk in chunks])
+                self.vector_store.delete_document(document_id)
+                records = [
+                    VectorRecord(
+                        id=f"{document_id}:{chunk.index}",
+                        vector=vector,
+                        metadata={
+                            "chunk_id": f"{document_id}:{chunk.index}",
+                            "chunk_index": chunk.index,
+                            "document_id": document_id,
+                            "document_name": document.name,
+                            "content_type": document.content_type,
+                            "tenant_id": document.tenant_id,
+                            "page": chunk.page,
+                            "text": chunk.text,
+                        },
+                    )
+                    for chunk, vector in zip(chunks, vectors, strict=True)
+                ]
+                self.vector_store.add(records)
+                self.repository.bump_corpus_revision()
+
+                self.repository.update_status(
+                    document_id, status="indexed", num_chunks=len(chunks)
+                )
+                duration = time.perf_counter() - started
+                INGESTION_LATENCY.labels(operation="index").observe(duration)
+                DOCUMENTS_INDEXED.labels(result="indexed").inc()
+                logger.info(
+                    "Document indexed",
+                    extra={
                         "document_id": document_id,
-                        "document_name": document.name,
-                        "content_type": document.content_type,
-                        "tenant_id": document.tenant_id,
-                        "page": chunk.page,
-                        "text": chunk.text,
+                        "chunks": len(chunks),
+                        "duration_ms": round(duration * 1000, 2),
                     },
                 )
-                for chunk, vector in zip(chunks, vectors, strict=True)
-            ]
-            self.vector_store.add(records)
-
-            self.repository.update_status(
-                document_id, status="indexed", num_chunks=len(chunks)
-            )
-            duration = time.perf_counter() - started
-            INGESTION_LATENCY.labels(operation="index").observe(duration)
-            DOCUMENTS_INDEXED.labels(result="indexed").inc()
-            logger.info(
-                "Document indexed",
-                extra={
-                    "document_id": document_id,
-                    "chunks": len(chunks),
-                    "duration_ms": round(duration * 1000, 2),
-                },
-            )
-            return len(chunks)
-        except IngestionError:
-            self.repository.update_status(
-                document_id, status="failed", num_chunks=0, error="no extractable text"
-            )
-            DOCUMENTS_INDEXED.labels(result="failed").inc()
-            raise
-        except Exception as exc:
-            self.repository.update_status(
-                document_id, status="failed", num_chunks=0, error=str(exc)
-            )
-            DOCUMENTS_INDEXED.labels(result="failed").inc()
-            logger.exception("Indexing failed", extra={"document_id": document_id})
-            raise IngestionError(f"Indexing failed: {exc}") from exc
+                return len(chunks)
+            except IngestionError:
+                self.repository.update_status(
+                    document_id, status="failed", num_chunks=0, error="no extractable text"
+                )
+                DOCUMENTS_INDEXED.labels(result="failed").inc()
+                raise
+            except Exception as exc:
+                self.repository.update_status(
+                    document_id, status="failed", num_chunks=0, error=str(exc)
+                )
+                DOCUMENTS_INDEXED.labels(result="failed").inc()
+                logger.exception("Indexing failed", extra={"document_id": document_id})
+                raise IngestionError(f"Indexing failed: {exc}") from exc
 
     def delete_document(self, document_id: str, tenant_id: str | None = None) -> None:
         """Remove a document's vectors and metadata row."""
 
-        document = self.repository.get(document_id, tenant_id)
-        if document is None:
-            raise DocumentNotFoundError(document_id)
-        self.vector_store.delete_document(document_id)
-        self.repository.delete(document_id)
+        with self._lock_for(document_id):
+            document = self.repository.get(document_id, tenant_id)
+            if document is None:
+                raise DocumentNotFoundError(document_id)
+            self.vector_store.delete_document(document_id)
+            self.repository.bump_corpus_revision()
+            self.repository.delete(document_id)
         logger.info("Document deleted", extra={"document_id": document_id})

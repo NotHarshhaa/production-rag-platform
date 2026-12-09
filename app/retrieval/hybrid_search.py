@@ -13,6 +13,7 @@ result lists with RRF — better coverage for compound questions.
 import heapq
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -126,21 +127,28 @@ class HybridRetriever:
         vector_store: VectorStore,
         settings: Settings,
         llm=None,
+        revision_provider: Callable[[], int] | None = None,
     ) -> None:
         self.embeddings = embeddings
         self.vector_store = vector_store
         self.settings = settings
         self.llm = llm
+        self._revision_provider = revision_provider
         self._bm25 = BM25Index()
         self._bm25_revision: int = -1
         self._metadata_by_key: dict[str, dict[str, Any]] = {}
         self._index_lock = threading.Lock()
 
-    def _ensure_bm25_index(self) -> BM25Index:
-        revision = self.vector_store.get_revision()
+    def current_revision(self) -> int:
+        if self._revision_provider is not None:
+            return self._revision_provider()
+        return self.vector_store.get_revision()
+
+    def _ensure_bm25_index(self) -> tuple[BM25Index, dict[str, dict[str, Any]]]:
+        revision = self.current_revision()
         if revision != self._bm25_revision:
             with self._index_lock:
-                revision = self.vector_store.get_revision()
+                revision = self.current_revision()
                 if revision != self._bm25_revision:
                     metadata_by_key: dict[str, dict[str, Any]] = {}
                     documents = []
@@ -149,11 +157,13 @@ class HybridRetriever:
                         documents.append(
                             (record.id, record.metadata.get("text", ""), record.metadata)
                         )
-                    self._bm25.build(documents)
+                    new_bm25 = BM25Index()
+                    new_bm25.build(documents)
+                    self._bm25 = new_bm25
                     self._metadata_by_key = metadata_by_key
                     self._bm25_revision = revision
                     logger.debug("BM25 index rebuilt", extra={"documents": len(documents)})
-        return self._bm25
+        return self._bm25, self._metadata_by_key
 
     def retrieve(
         self,
@@ -186,9 +196,13 @@ class HybridRetriever:
         )
 
     def _retrieve_agentic(
-        self, question: str, top_k: int, metadata_filter: dict[str, Any] | None
+        self,
+        question: str,
+        top_k: int,
+        metadata_filter: dict[str, Any] | None,
+        subqueries: list[str] | None = None,
     ) -> list[RetrievedChunk]:
-        subqueries = self.subqueries_for(question)
+        subqueries = subqueries if subqueries is not None else self.subqueries_for(question)
         candidate_k = max(top_k, self.settings.retrieval_candidate_k)
         per_query_limit = min(candidate_k, max(top_k, top_k * 2))
 
@@ -237,7 +251,12 @@ class HybridRetriever:
         candidate_k = max(top_k, self.settings.retrieval_candidate_k)
         query_vector = self.embeddings.embed_query(question)
         vector_hits = self.vector_store.search(query_vector, candidate_k, metadata_filter)
-        bm25_hits = self._ensure_bm25_index().search(question, candidate_k, metadata_filter)
+        if self.settings.min_relevance_score > 0:
+            vector_hits = [
+                hit for hit in vector_hits if hit.score >= self.settings.min_relevance_score
+            ]
+        bm25, bm25_metadata = self._ensure_bm25_index()
+        bm25_hits = bm25.search(question, candidate_k, metadata_filter)
 
         fused: dict[str, float] = {}
         metadata_by_key: dict[str, dict[str, Any]] = {}
@@ -247,14 +266,12 @@ class HybridRetriever:
             fused[hit.id] = fused.get(hit.id, 0.0) + 1.0 / (RRF_K + rank)
             metadata_by_key[hit.id] = hit.metadata
             sources_by_key.setdefault(hit.id, set()).add("vector")
-        # Refresh the BM25 index (and its metadata cache) before fusing.
-        self._ensure_bm25_index()
         for rank, (key, _score) in enumerate(bm25_hits, start=1):
             fused[key] = fused.get(key, 0.0) + 1.0 / (RRF_K + rank)
             if key not in metadata_by_key:
                 # BM25 hit outside the vector top-N: metadata is cached from
                 # the last index rebuild.
-                metadata = self._metadata_by_key.get(key)
+                metadata = bm25_metadata.get(key)
                 if metadata is not None:
                     metadata_by_key[key] = metadata
             if key in metadata_by_key:
@@ -311,13 +328,14 @@ class HybridRetriever:
 
         bm25_hits: list[dict[str, Any]] = []
         subqueries: list[str] = []
-        if retrieval_mode == "hybrid" or retrieval_mode == "agentic":
+        if retrieval_mode in ("hybrid", "agentic"):
             if retrieval_mode == "agentic":
                 subqueries = self.subqueries_for(question)
-            bm25_raw = self._ensure_bm25_index().search(question, candidate_k, metadata_filter)
+            bm25, bm25_metadata = self._ensure_bm25_index()
+            bm25_raw = bm25.search(question, candidate_k, metadata_filter)
             meta_lookup = {hit.id: hit.metadata for hit in vector_hits_raw}
             for rank, (key, score) in enumerate(bm25_raw, start=1):
-                meta = meta_lookup.get(key) or self._metadata_by_key.get(key)
+                meta = meta_lookup.get(key) or bm25_metadata.get(key)
                 meta = meta or {}
                 bm25_hits.append(
                     {
@@ -331,9 +349,16 @@ class HybridRetriever:
                     }
                 )
 
-        fused_chunks = self.retrieve(
-            question, top_k=top_k, metadata_filter=metadata_filter, mode=mode
-        )
+        if retrieval_mode == "agentic":
+            fused_chunks = self._retrieve_agentic(
+                question, top_k, metadata_filter, subqueries=subqueries
+            )
+            RETRIEVAL_LATENCY.observe(time.perf_counter() - started)
+            RETRIEVED_CHUNKS.labels(mode=retrieval_mode).observe(len(fused_chunks))
+        else:
+            fused_chunks = self.retrieve(
+                question, top_k=top_k, metadata_filter=metadata_filter, mode=mode
+            )
         latency_ms = round((time.perf_counter() - started) * 1000, 2)
 
         return {

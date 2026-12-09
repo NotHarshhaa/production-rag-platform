@@ -5,6 +5,7 @@ API returns 202 Accepted immediately; clients poll GET /documents/{id} for
 status transitions (uploaded -> indexed/failed).
 """
 
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from app.core.logging import get_logger
@@ -19,10 +20,22 @@ class BackgroundIndexer:
     def __init__(self, pipeline: IngestionPipeline, workers: int = 2) -> None:
         self.pipeline = pipeline
         self._pool = ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="ingest")
-        self.queued = 0
+        self._lock = threading.Lock()
+        self._queued = 0
+        self._active_ids: set[str] = set()
+
+    @property
+    def queued(self) -> int:
+        with self._lock:
+            return self._queued
 
     def submit(self, document_id: str) -> None:
-        self.queued += 1
+        with self._lock:
+            if document_id in self._active_ids:
+                logger.info("Indexing already queued", extra={"document_id": document_id})
+                return
+            self._active_ids.add(document_id)
+            self._queued += 1
         self._pool.submit(self._run, document_id)
         logger.info("Indexing queued", extra={"document_id": document_id})
 
@@ -37,7 +50,9 @@ class BackgroundIndexer:
                 extra={"document_id": document_id, "error": str(exc)},
             )
         finally:
-            self.queued = max(0, self.queued - 1)
+            with self._lock:
+                self._active_ids.discard(document_id)
+                self._queued = max(0, self._queued - 1)
 
     def shutdown(self) -> None:
-        self._pool.shutdown(wait=False)
+        self._pool.shutdown(wait=True, cancel_futures=True)

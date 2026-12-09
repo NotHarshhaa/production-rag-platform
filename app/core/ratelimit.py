@@ -22,12 +22,18 @@ class SlidingWindowLimiter:
         self.window_seconds = window_seconds
         self._hits: dict[str, deque] = {}
         self._lock = threading.Lock()
+        self._ops = 0
 
     def allow(self, subject: str) -> bool:
         if self.limit <= 0:
             return True
-        window_start = time.monotonic() - self.window_seconds
+        now = time.monotonic()
+        window_start = now - self.window_seconds
         with self._lock:
+            self._ops += 1
+            if self._ops >= 500 or len(self._hits) > 1000:
+                self._prune(window_start)
+                self._ops = 0
             hits = self._hits.setdefault(
                 subject, deque(maxlen=max(1, self.limit))
             )
@@ -35,8 +41,17 @@ class SlidingWindowLimiter:
                 hits.popleft()
             if len(hits) >= self.limit:
                 return False
-            hits.append(time.monotonic())
+            hits.append(now)
             return True
+
+    def _prune(self, window_start: float) -> None:
+        expired = [
+            key
+            for key, hits in self._hits.items()
+            if not hits or hits[-1] < window_start
+        ]
+        for key in expired:
+            del self._hits[key]
 
     def clear(self, subject: str | None = None) -> None:
         with self._lock:

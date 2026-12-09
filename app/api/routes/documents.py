@@ -1,5 +1,7 @@
 """Document upload, indexing, update, listing, and deletion."""
 
+import re
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
@@ -252,12 +254,13 @@ def download_document(
     document_id: str, container: _Container, tenant: Tenant
 ) -> Response:
     """Download the original uploaded document with proper content headers."""
-    document = container.repository.get(document_id, tenant)
+    document = container.repository.get(document_id, tenant, include_content=True)
     if document is None or document.content is None:
         raise _not_found(document_id)
 
+    safe_name = re.sub(r'["\\\r\n\x00-\x1f]', "_", Path(document.name).name) or "download"
     headers = {
-        "Content-Disposition": f'attachment; filename="{document.name}"',
+        "Content-Disposition": f'attachment; filename="{safe_name}"',
         "Content-Length": str(len(document.content)),
     }
     return Response(
