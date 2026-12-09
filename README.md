@@ -8,6 +8,10 @@
 
 > An open-source reference implementation for building reliable, observable, and evaluable RAG systems.
 
+<p align="center">
+  <img src="docs/images/banner.png" alt="Production RAG Platform" width="100%">
+</p>
+
 ## Overview
 
 Building a document chatbot is relatively straightforward. Building a RAG application that retrieves the right information, cites its sources, handles failures, and can be evaluated in production is a different challenge.
