@@ -162,7 +162,12 @@ production-rag-platform/
 │   └── ui/index.html            # Built-in Web UI
 ├── deploy/kubernetes/           # Deployment, StatefulSets, HPA, Ingress
 ├── docker/                      # Prometheus config & Grafana dashboard provisioning
-├── docs/                        # Architecture & evaluation guides
+├── docs/
+│   ├── setup.md                 # Local, Docker Compose, and provider setup guide
+│   ├── api-guide.md             # Auth, documents, query modes, streaming, conversations
+│   ├── operations.md            # Metrics, tracing, multi-replica notes, troubleshooting
+│   ├── architecture.md          # Design decisions and module walkthrough
+│   └── evaluation.md            # Metrics definitions and baseline workflow
 ├── evals/                       # Versioned evaluation datasets & reports
 ├── scripts/                     # CLI ingestion & query tools
 └── tests/                       # Unit, integration, and evaluation tests
