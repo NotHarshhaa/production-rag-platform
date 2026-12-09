@@ -83,7 +83,7 @@ class Settings(BaseSettings):
 
     # Uploads
     max_upload_size_mb: int = 25
-    allowed_extensions: str = "pdf,txt,md"
+    allowed_extensions: str = "pdf,txt,md,csv,html,htm,json"
 
     # Authentication and multi-tenancy
     auth_enabled: bool = False

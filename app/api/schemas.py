@@ -18,6 +18,7 @@ class DocumentOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     duplicate: bool = False
+    tags: dict[str, str] = Field(default_factory=dict)
 
 
 class DocumentChunkOut(BaseModel):
@@ -52,6 +53,8 @@ class QueryRequest(BaseModel):
     include_chunks: bool = True
     # Restrict retrieval to specific documents (document UUIDs).
     document_ids: list[str] | None = None
+    # Restrict retrieval to documents matching all tag key/value pairs.
+    tags: dict[str, str] | None = None
     # "hybrid" combines BM25 + vectors; "semantic" uses vectors only;
     # "agentic" decomposes the question into sub-queries and fuses results.
     mode: Literal["hybrid", "semantic", "agentic"] | None = None
@@ -115,6 +118,7 @@ class RetrievalPreviewRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     top_k: int = Field(default=5, ge=1, le=50)
     document_ids: list[str] | None = None
+    tags: dict[str, str] | None = None
     mode: Literal["hybrid", "semantic", "agentic"] | None = None
 
 
@@ -169,4 +173,26 @@ class ConversationDetailOut(ConversationOut):
 
 class ConversationRenameRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
+
+
+# --- Feedback --------------------------------------------------------------
+
+
+class FeedbackCreateRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    answer: str = Field(min_length=1, max_length=20000)
+    rating: Literal["up", "down"]
+    conversation_id: str | None = None
+    comment: str | None = Field(default=None, max_length=2000)
+
+
+class FeedbackOut(BaseModel):
+    id: str
+    tenant_id: str
+    conversation_id: str | None = None
+    question: str
+    answer: str
+    rating: Literal["up", "down"]
+    comment: str | None = None
+    created_at: datetime
 

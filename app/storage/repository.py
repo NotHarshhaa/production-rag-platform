@@ -19,6 +19,7 @@ from app.storage.database import (
     Conversation,
     ConversationMessage,
     Document,
+    Feedback,
     SystemState,
 )
 
@@ -47,6 +48,7 @@ class DocumentRepository:
         sha256: str,
         content: bytes,
         tenant_id: str = DEFAULT_TENANT,
+        tags: dict[str, str] | None = None,
     ) -> Document:
         document = Document(
             id=uuid.uuid4().hex,
@@ -56,6 +58,7 @@ class DocumentRepository:
             sha256=sha256,
             tenant_id=tenant_id,
             status="uploaded",
+            tags=json.dumps(tags) if tags else None,
             content=content,
         )
         with Session(self.engine) as session:
@@ -109,6 +112,7 @@ class DocumentRepository:
         size_bytes: int,
         sha256: str,
         content: bytes,
+        tags: dict[str, str] | None = None,
     ) -> Document | None:
         """Overwrite a document's content and reset its index state."""
 
@@ -121,6 +125,8 @@ class DocumentRepository:
             document.size_bytes = size_bytes
             document.sha256 = sha256
             document.content = content
+            if tags is not None:
+                document.tags = json.dumps(tags) if tags else None
             document.status = "uploaded"
             document.num_chunks = 0
             document.error = None
@@ -246,6 +252,16 @@ class DocumentRepository:
             )
             session.commit()
             return updated.rowcount == 1
+
+    @staticmethod
+    def tags_of(document: Document) -> dict[str, str]:
+        if not document.tags:
+            return {}
+        try:
+            parsed = json.loads(document.tags)
+            return {str(k): str(v) for k, v in parsed.items()} if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:  # pragma: no cover - defensive
+            return {}
 
 
 class ConversationRepository:
@@ -388,3 +404,44 @@ class ConversationRepository:
             return json.loads(message.citations)
         except json.JSONDecodeError:  # pragma: no cover - defensive
             return []
+
+
+class FeedbackRepository:
+    """Tenant-scoped storage for user answer feedback."""
+
+    def __init__(self, engine) -> None:
+        self.engine = engine
+
+    def create(
+        self,
+        question: str,
+        answer: str,
+        rating: str,
+        tenant_id: str = DEFAULT_TENANT,
+        conversation_id: str | None = None,
+        comment: str | None = None,
+    ) -> Feedback:
+        item = Feedback(
+            id=uuid.uuid4().hex,
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+            question=question,
+            answer=answer,
+            rating=rating,
+            comment=comment,
+        )
+        with Session(self.engine) as session:
+            session.add(item)
+            session.commit()
+            session.refresh(item)
+            session.expunge(item)
+        return item
+
+    def list(self, tenant_id: str | None = None, limit: int = 100) -> list[Feedback]:
+        with Session(self.engine) as session:
+            stmt = select(Feedback).order_by(Feedback.created_at.desc()).limit(limit)
+            if tenant_id is not None:
+                stmt = stmt.where(Feedback.tenant_id == tenant_id)
+            items = list(session.scalars(stmt))
+            session.expunge_all()
+            return items

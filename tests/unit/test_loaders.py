@@ -57,3 +57,18 @@ def test_load_pdf_document():
 def test_load_unsupported_raises():
     with pytest.raises(UnsupportedFileTypeError):
         load_document("thing.docx", b"whatever")
+
+
+def test_load_html_csv_json_documents():
+    raw_html = b"<html><script>bad()</script><body><h1>Title</h1><p>Hello</p></body></html>"
+    html = load_document("page.html", raw_html)
+    assert html.content_type == "text/html"
+    assert "Title" in html.text and "Hello" in html.text and "bad()" not in html.text
+
+    csv_doc = load_document("data.csv", b"name,role\nAlice,Engineer")
+    assert csv_doc.content_type == "text/csv"
+    assert "Alice | Engineer" in csv_doc.text
+
+    json_doc = load_document("cfg.json", b'{"service":"rag"}')
+    assert json_doc.content_type == "application/json"
+    assert '"service": "rag"' in json_doc.text

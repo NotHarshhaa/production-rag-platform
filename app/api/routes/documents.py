@@ -1,5 +1,6 @@
 """Document upload, indexing, update, listing, and deletion."""
 
+import json
 import re
 from pathlib import Path
 from typing import Annotated
@@ -20,6 +21,7 @@ from app.ingestion.pipeline import (
     DuplicateDocumentError,
     IngestionError,
 )
+from app.storage.repository import DocumentRepository
 
 logger = get_logger(__name__)
 
@@ -66,6 +68,31 @@ def _read_upload(file: UploadFile, container: ServiceContainer) -> bytes:
     return bytes(buffer)
 
 
+def _parse_tags(raw: str | None) -> dict[str, str]:
+    if not raw or not raw.strip():
+        return {}
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                return {str(k).strip(): str(v).strip() for k, v in parsed.items() if str(k).strip()}
+        except json.JSONDecodeError:
+            pass
+    tags: dict[str, str] = {}
+    for pair in stripped.split(","):
+        if ":" in pair:
+            k, v = pair.split(":", 1)
+        elif "=" in pair:
+            k, v = pair.split("=", 1)
+        else:
+            continue
+        k, v = k.strip(), v.strip()
+        if k:
+            tags[k] = v
+    return tags
+
+
 def _to_dict(document) -> dict:
     return {
         "id": document.id,
@@ -78,6 +105,7 @@ def _to_dict(document) -> dict:
         "error": document.error,
         "created_at": document.created_at,
         "updated_at": document.updated_at,
+        "tags": DocumentRepository.tags_of(document),
     }
 
 
@@ -88,6 +116,7 @@ def upload_document(
     tenant: Tenant,
     response: Response,
     auto_index: bool = False,
+    tags: str | None = None,
 ) -> DocumentOut:
     """Store a document.
 
@@ -98,8 +127,12 @@ def upload_document(
 
     try:
         data = _read_upload(file, container)
+        parsed_tags = _parse_tags(tags)
         document_id, duplicate = container.pipeline.ingest(
-            name=file.filename or "upload", data=data, tenant_id=tenant
+            name=file.filename or "upload",
+            data=data,
+            tenant_id=tenant,
+            tags=parsed_tags or None,
         )
         document = container.repository.get(document_id, tenant)
 

@@ -70,7 +70,13 @@ class IngestionPipeline:
                 self._doc_locks[document_id] = lock
             return lock
 
-    def ingest(self, name: str, data: bytes, tenant_id: str = DEFAULT_TENANT) -> tuple[str, bool]:
+    def ingest(
+        self,
+        name: str,
+        data: bytes,
+        tenant_id: str = DEFAULT_TENANT,
+        tags: dict[str, str] | None = None,
+    ) -> tuple[str, bool]:
         """Persist an upload. Returns (document_id, is_duplicate).
 
         Duplicate detection is content-based and per tenant: a byte-identical
@@ -95,6 +101,7 @@ class IngestionPipeline:
                 sha256=sha256,
                 content=data,
                 tenant_id=tenant_id,
+                tags=tags,
             )
         except IntegrityError:
             existing = self.repository.get_by_sha256(sha256, tenant_id)
@@ -117,6 +124,7 @@ class IngestionPipeline:
         name: str,
         data: bytes,
         tenant_id: str = DEFAULT_TENANT,
+        tags: dict[str, str] | None = None,
     ) -> str:
         """Replace a document's content and re-index it. Returns the chunk count.
 
@@ -143,6 +151,7 @@ class IngestionPipeline:
             size_bytes=len(data),
             sha256=sha256,
             content=data,
+            tags=tags,
         )
         logger.info("Document content replaced", extra={"document_id": document_id})
         return self.index_document(document_id)
@@ -172,6 +181,9 @@ class IngestionPipeline:
 
                 vectors = self.embeddings.embed_documents([chunk.text for chunk in chunks])
                 self.vector_store.delete_document(document_id)
+                doc_tags = {
+                    f"tag_{k}": v for k, v in DocumentRepository.tags_of(document).items()
+                }
                 records = [
                     VectorRecord(
                         id=f"{document_id}:{chunk.index}",
@@ -185,6 +197,7 @@ class IngestionPipeline:
                             "tenant_id": document.tenant_id,
                             "page": chunk.page,
                             "text": chunk.text,
+                            **doc_tags,
                         },
                     )
                     for chunk, vector in zip(chunks, vectors, strict=True)

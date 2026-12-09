@@ -11,7 +11,16 @@ from fastapi.responses import JSONResponse
 
 from app import __version__
 from app.api.dependencies import build_container
-from app.api.routes import conversations, documents, health, maintenance, query, ui
+from app.api.routes import (
+    conversations,
+    documents,
+    evals,
+    feedback,
+    health,
+    maintenance,
+    query,
+    ui,
+)
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger, request_id_var
 from app.core.ratelimit import SlidingWindowLimiter
@@ -145,6 +154,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(documents.router)
     app.include_router(query.router)
     app.include_router(conversations.router)
+    app.include_router(feedback.router)
+    app.include_router(evals.router)
     app.include_router(maintenance.router)
     if settings.metrics_enabled:
         app.include_router(metrics_router)

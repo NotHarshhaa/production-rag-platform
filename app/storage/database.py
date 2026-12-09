@@ -43,6 +43,7 @@ class Document(Base):
     status: Mapped[str] = mapped_column(default="uploaded", index=True)
     num_chunks: Mapped[int] = mapped_column(default=0)
     error: Mapped[str | None] = mapped_column(default=None)
+    tags: Mapped[str | None] = mapped_column(Text, default=None)
     created_at: Mapped[datetime] = mapped_column(default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(default=_utcnow, onupdate=_utcnow)
     content: Mapped[bytes] = mapped_column(deferred=True)
@@ -106,6 +107,21 @@ class SystemState(Base):
     value: Mapped[str] = mapped_column(Text)
 
 
+class Feedback(Base):
+    """User feedback (thumbs up/down + optional comment) on generated answers."""
+
+    __tablename__ = "feedback"
+
+    id: Mapped[str] = mapped_column(primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), default=DEFAULT_TENANT, index=True)
+    conversation_id: Mapped[str | None] = mapped_column(String(64), default=None, index=True)
+    question: Mapped[str] = mapped_column(Text)
+    answer: Mapped[str] = mapped_column(Text)
+    rating: Mapped[str] = mapped_column(String(16))
+    comment: Mapped[str | None] = mapped_column(Text, default=None)
+    created_at: Mapped[datetime] = mapped_column(default=_utcnow)
+
+
 def build_engine(database_url: str):
     """Create an engine, creating the parent directory for SQLite URLs."""
 
@@ -141,13 +157,15 @@ def _ensure_tenant_column(engine) -> None:
     if "documents" not in inspector.get_table_names():
         return
     columns = {column["name"] for column in inspector.get_columns("documents")}
-    if "tenant_id" in columns:
-        return
-    with engine.begin() as connection:
-        connection.execute(
-            text(
-                f"ALTER TABLE documents ADD COLUMN tenant_id VARCHAR(64) "
-                f"NOT NULL DEFAULT '{DEFAULT_TENANT}'"
+    if "tenant_id" not in columns:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    f"ALTER TABLE documents ADD COLUMN tenant_id VARCHAR(64) "
+                    f"NOT NULL DEFAULT '{DEFAULT_TENANT}'"
+                )
             )
-        )
-    print("Upgraded documents table: added tenant_id column (default 'public')")
+        print("Upgraded documents table: added tenant_id column (default 'public')")
+    if "tags" not in columns:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE documents ADD COLUMN tags TEXT"))

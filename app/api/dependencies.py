@@ -15,7 +15,11 @@ from app.retrieval.hybrid_search import HybridRetriever
 from app.retrieval.reranker import build_reranker
 from app.retrieval.vector_store import build_vector_store
 from app.storage.database import build_engine, init_db
-from app.storage.repository import ConversationRepository, DocumentRepository
+from app.storage.repository import (
+    ConversationRepository,
+    DocumentRepository,
+    FeedbackRepository,
+)
 
 
 @dataclass
@@ -29,6 +33,7 @@ class ServiceContainer:
     reranker: object
     answer_service: AnswerService
     conversations: ConversationRepository
+    feedback: FeedbackRepository | None = None
     indexer: BackgroundIndexer | None = None
     retention_sweeper: RetentionSweeper | None = None
     # Per-key quota limiters, keyed by the quota value (requests per minute).
@@ -54,6 +59,7 @@ def build_container(settings: Settings | None = None) -> ServiceContainer:
     init_db(engine)
     repository = DocumentRepository(engine)
     conversations = ConversationRepository(engine)
+    feedback = FeedbackRepository(engine)
 
     embeddings = build_embedding_provider(settings)
     # Prime the provider so the vector store is created with the right dimension.
@@ -95,6 +101,7 @@ def build_container(settings: Settings | None = None) -> ServiceContainer:
         reranker=reranker,
         answer_service=answer_service,
         conversations=conversations,
+        feedback=feedback,
         indexer=indexer,
         retention_sweeper=retention_sweeper,
     )

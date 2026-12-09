@@ -27,11 +27,19 @@ router = APIRouter(tags=["query"])
 _Container = Annotated[ServiceContainer, Depends(get_container)]
 
 
-def _build_filter(tenant: str, document_ids: list[str] | None) -> dict:
+def _build_filter(
+    tenant: str,
+    document_ids: list[str] | None,
+    tags: dict[str, str] | None = None,
+) -> dict:
     # Tenant scoping is enforced server-side, never taken from the request.
     metadata_filter: dict = {"tenant_id": tenant}
     if document_ids:
         metadata_filter["document_id"] = document_ids
+    if tags:
+        for key, value in tags.items():
+            if key.strip():
+                metadata_filter[f"tag_{key.strip()}"] = str(value)
     return metadata_filter
 
 
@@ -100,7 +108,7 @@ def query(request: QueryRequest, container: _Container, tenant: Tenant) -> Query
         result: AnswerResult = container.answer_service.answer(
             question=request.question,
             top_k=request.top_k,
-            metadata_filter=_build_filter(tenant, request.document_ids),
+            metadata_filter=_build_filter(tenant, request.document_ids, request.tags),
             mode=request.mode,
             conversation_history=history_dicts,
         )
@@ -176,7 +184,7 @@ def query_stream(
             for event in container.answer_service.stream_answer(
                 question=request.question,
                 top_k=request.top_k,
-                metadata_filter=_build_filter(tenant, request.document_ids),
+                metadata_filter=_build_filter(tenant, request.document_ids, request.tags),
                 mode=request.mode,
                 conversation_history=history_dicts,
             ):
@@ -220,7 +228,7 @@ def preview_retrieval(
 
     Runs scoring without LLM generation to allow fast debugging.
     """
-    metadata_filter = _build_filter(tenant, request.document_ids)
+    metadata_filter = _build_filter(tenant, request.document_ids, request.tags)
     raw = container.retriever.debug_retrieve(
         question=request.question,
         top_k=request.top_k,
